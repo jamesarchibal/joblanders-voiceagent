@@ -1743,10 +1743,17 @@ async def entrypoint(ctx: JobContext) -> None:
             pass
 
     async def _write_call_log() -> None:
-        # Browser test sessions (Probar Lander) run the full agent but must NOT pollute
-        # the real-call metrics in the Estado tab — skip persisting them.
-        if (call_room_name or "").startswith("webtest-"):
-            print(f"[CALLLOG] skip webtest room {call_room_name!r}")
+        # Only a telephony room is a call. The old guard named ONE harness
+        # ("webtest-", the dashboard tester) and let every other one through, so
+        # 19 of the 78 rows in the table were my own smoke rooms (smoke-*,
+        # siptest*, warmup-test-*): no caller, 167 TTS characters of greeting,
+        # zero model tokens. They were counted as calls with an empty transcript,
+        # which is what made the transcript look broken when it was not.
+        # The test is the SAME "call_" prefix the caller is parsed from above, so
+        # the two cannot drift; if LiveKit ever renames the room, this line says
+        # so out loud in worker.log instead of dropping calls in silence.
+        if not (call_room_name or "").startswith("call_"):
+            print(f"[CALLLOG] skip {call_room_name!r}: not a telephony room, no row written")
             return
 
         # Real per-provider usage (not a transcript-length estimate) — see

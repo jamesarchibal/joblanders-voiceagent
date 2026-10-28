@@ -99,20 +99,57 @@ def check_anthropic() -> tuple[str, str]:
     return "FAIL", f"HTTP {status} ({(data or {}).get('_error', 'auth error')})"
 
 
+# Every key config.py reads, with the field INSIDE the value that it reads. A row
+# can exist and still be ignored: load_config checks the inner field and silently
+# keeps the local default if the shape is wrong, so "the row is there" is not the
+# same as "the setting is live". Checked against config.py:75-125.
+CONFIG_KEYS = {
+    "system_prompt": "text",
+    "prompt_recepcion": "text",
+    "prompt_ventas": "text",
+    "prompt_soporte": "text",
+    "knowledge": "facts",
+    "voice_params": "fields",
+    "transfer_script": "text",
+    "clients": "list",
+    "directory": "people",
+    "agents": "list",
+}
+
+
 def check_supabase() -> tuple[str, str]:
     # Non-fatal by design (config.py degrades to local defaults), but WARN loudly:
     # this is the exact failure mode that silently disconnected the dashboard once.
     if not (SUPABASE_URL and SUPABASE_KEY):
         return "WARN", "SUPABASE_URL/KEY not set — agent runs on local defaults only"
-    url = f"{SUPABASE_URL}/rest/v1/landeros_config?select=key&limit=1"
+    url = f"{SUPABASE_URL}/rest/v1/landeros_config?select=key,value"
     status, data = _get(
         url,
         headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"},
     )
-    if status == 200:
-        return "OK", "reachable"
-    err = (data or {}).get("_error") if isinstance(data, dict) else None
-    return "WARN", f"unreachable (HTTP {status}{', ' + err if err else ''}) — using local defaults"
+    if status != 200 or not isinstance(data, list):
+        err = (data or {}).get("_error") if isinstance(data, dict) else None
+        return "WARN", f"unreachable (HTTP {status}{', ' + err if err else ''}) — using local defaults"
+
+    # Reachable was all this used to report, and reachable was never the question.
+    # Measured 28 Oct 2026: the table held 4 rows (clients, directory, evals,
+    # knowledge), so 7 of the 10 settings the agent reads were falling back to the
+    # files and env vars in this repo, and nothing anywhere said so. Changing the
+    # prompt in the dashboard did nothing, and the dashboard had no way to tell you.
+    rows = {r.get("key"): r.get("value") for r in data if isinstance(r, dict)}
+    live, missing = [], []
+    for key, field in CONFIG_KEYS.items():
+        val = rows.get(key)
+        if isinstance(val, dict) and val.get(field):
+            live.append(key)
+        else:
+            missing.append(key if key not in rows else f"{key}(no .{field})")
+    if not missing:
+        return "OK", f"all {len(CONFIG_KEYS)} settings live from the dashboard"
+    return "WARN", (
+        f"{len(live)}/{len(CONFIG_KEYS)} settings live; falling back to local defaults for: "
+        + ", ".join(missing)
+    )
 
 
 CHECKS = [

@@ -17,6 +17,13 @@ voice-samples/
 worker.log
 *.log
 
+# Real call transcripts, rebuilt on demand with `python evals/health.py --corpus`.
+# Not committed for two reasons. It is generated, so the database is the source of
+# truth and a copy in git can only go stale. And it is what real people said on the
+# phone: the number is stripped and the caller is digested, but a first name inside
+# a sentence is not something a redaction pass can promise to catch.
+evals/corpus.json
+
 # Google Drive / macOS cruft
 .DS_Store
 *.gdoc
