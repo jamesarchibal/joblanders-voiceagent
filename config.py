@@ -45,6 +45,109 @@ class RemoteConfig:
     directory: list[dict] = field(default_factory=list)  # [{department,person,role,keywords,phone}]
 
 
+@dataclass
+class DemoAgent:
+    """El agente que un visitante se configuró él mismo en arch-e.world/lander.
+
+    Se guarda con su teléfono como clave (tabla `landeros_demo_agents`, escrita
+    por POST /api/lander/demo en el dashboard). Cuando esa persona llama a
+    nuestro número, esta llamada se atiende COMO SU AGENTE: su contexto se anexa
+    al prompt base (que conserva las reglas de conducta) y su conocimiento
+    SUSTITUYE al de Joblanders, porque mezclarlos daría nuestros precios a su
+    cliente.
+
+    Esto existe para poder probar el producto sin comprar un número por cliente,
+    que es el único paso que ningún proveedor automatiza sin papeles.
+    """
+
+    phone: str = ""
+    empresa: str | None = None
+    persona: str | None = None
+    knowledge: list[dict] = field(default_factory=list)  # [{topic, answer}, ...]
+    transfer_name: str | None = None
+    transfer_phone: str | None = None
+    calls: int = 0
+
+
+def _last9(phone: str) -> str:
+    """Últimos 9 dígitos. Igual que `_last9()` en agent.py: el caller-ID llega
+    con prefijo distinto según por dónde entre la llamada."""
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    return digits[-9:] if len(digits) >= 9 else digits
+
+
+def _request(url: str, method: str = "GET", body: bytes | None = None) -> bytes:
+    req = urllib.request.Request(
+        url,
+        method=method,
+        data=body,
+        headers={
+            "apikey": SUPABASE_KEY or "",
+            "Authorization": f"Bearer {SUPABASE_KEY or ''}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 (trusted URL)
+        return resp.read()
+
+
+def load_demo(caller: str | None) -> DemoAgent | None:
+    """Busca el agente que configuró quien llama. Nunca lanza; None si no hay.
+
+    Devuelve None en silencio cuando no hay Supabase, cuando el caller-ID no
+    llega (llamada sin identificar) o cuando esa persona no ha pasado por la
+    landing. Esos tres casos son lo normal, no un error: la llamada sigue y la
+    atiende Lander con la configuración de Joblanders.
+    """
+    # Exactamente 9 dígitos. `_last9` devuelve lo que haya cuando hay menos, y
+    # el endpoint solo guarda claves de 9, así que un caller-ID corto (una
+    # extensión interna, un número oculto) solo gastaría una consulta a ciegas.
+    key = _last9(caller or "")
+    if len(key) != 9 or not (SUPABASE_URL and SUPABASE_KEY):
+        return None
+    try:
+        raw = _request(
+            f"{SUPABASE_URL}/rest/v1/landeros_demo_agents"
+            f"?phone9=eq.{key}&select=phone,empresa,persona,knowledge,"
+            "transfer_name,transfer_phone,calls&limit=1"
+        )
+        rows = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 (degrade gracefully on any failure)
+        print(f"[DEMO] lookup failed ({exc!r}); continuing as Lander")
+        return None
+
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    kb = row.get("knowledge")
+    demo = DemoAgent(
+        phone=str(row.get("phone") or ""),
+        empresa=row.get("empresa"),
+        persona=row.get("persona"),
+        knowledge=[f for f in (kb if isinstance(kb, list) else []) if isinstance(f, dict)],
+        transfer_name=row.get("transfer_name"),
+        transfer_phone=row.get("transfer_phone"),
+        calls=int(row.get("calls") or 0),
+    )
+
+    # Contador de uso. Se escribe después de leer y se ignora el fallo: saber
+    # cuántas veces se prueba la demo no vale una llamada caída.
+    try:
+        _request(
+            f"{SUPABASE_URL}/rest/v1/landeros_demo_agents?phone9=eq.{key}",
+            method="PATCH",
+            body=json.dumps({"calls": demo.calls + 1}).encode("utf-8"),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    print(
+        f"[DEMO] caller={caller!r} -> agente propio empresa={demo.empresa!r} "
+        f"facts={len(demo.knowledge)} llamada numero {demo.calls + 1}"
+    )
+    return demo
+
+
 def _fetch_rows() -> list[dict]:
     url = f"{SUPABASE_URL}/rest/v1/landeros_config?select=key,value"
     req = urllib.request.Request(

@@ -52,7 +52,7 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 import eleven_v4
 from calllog import fetch_prior_calls, save_call_log
-from config import load_config
+from config import load_config, load_demo
 
 load_dotenv(override=True)
 
@@ -1465,6 +1465,58 @@ _ROLE_AGENTS = {
 }
 
 
+def _demo_block(demo) -> str:
+    """Bloque que convierte a Lander en EL agente de quien llama.
+
+    Se ANEXA al prompt base, nunca lo sustituye: el prompt base es el que lleva
+    las reglas que no se negocian (decir que es una IA si se lo preguntan, no
+    inventar lo que no sabe, ofrecer pasar con una persona). Lo que cambia aquí
+    es de quién trabaja y de qué negocio habla.
+    """
+    empresa = (demo.empresa or "").strip() or "la empresa de quien llama"
+    lines = [
+        "",
+        "=" * 70,
+        "ESTA LLAMADA ES UNA PRUEBA DEL PRODUCTO. Quien llama se ha configurado",
+        "su propio agente en nuestra web, y tú eres ESE agente, no el de",
+        "Joblanders. Durante toda la llamada:",
+        f"  - Trabajas para: {empresa}.",
+        "  - NO hables de Joblanders, ni de nuestros precios, ni de nuestros",
+        "    servicios. No existen en esta llamada.",
+        "  - Si te preguntan algo que no está en tus datos, dilo y ofrece pasar",
+        "    con la persona de contacto. No lo inventes.",
+        "",
+    ]
+    if (demo.persona or "").strip():
+        lines += ["QUIÉN ERES Y QUÉ NEGOCIO ATIENDES:", demo.persona.strip(), ""]
+    if (demo.transfer_name or "").strip():
+        lines += [f"PERSONA DE CONTACTO PARA PASAR LA LLAMADA: {demo.transfer_name.strip()}", ""]
+    lines += ["=" * 70, ""]
+    return "\n".join(lines)
+
+
+def _demo_directory(demo) -> list[dict]:
+    """Directorio de una sola persona: la que puso en el formulario.
+
+    Sustituye al directorio de Joblanders, porque pasarle la llamada a nuestro
+    comercial en una prueba de otro negocio no tiene ningún sentido. Sin
+    teléfono no hay fila: así `transfer_to_human` no tiene a dónde marcar y el
+    agente se queda con el recado, que es el comportamiento correcto.
+    """
+    phone = (demo.transfer_phone or "").strip()
+    if not phone:
+        return []
+    return [
+        {
+            "department": "Contacto",
+            "person": (demo.transfer_name or "").strip() or "la persona de contacto",
+            "role": "Contacto",
+            "keywords": "",
+            "phone": phone,
+        }
+    ]
+
+
 def _dialed_number(ctx) -> str | None:
     """The DID (which of OUR numbers) the caller dialled, for separate-mode routing.
 
@@ -1544,12 +1596,37 @@ async def entrypoint(ctx: JobContext) -> None:
     # room "call_<phone>_<random>" (e.g. "call_+34623004169_H9CcJpBaDFF5"), so we must
     # take the part BETWEEN "call_" and the trailing random id — NOT rsplit's last
     # chunk (that grabbed the random id and made every caller look unknown).
+    # Las SALIENTES las marca el panel del cliente ("llámame ahora", ver
+    # app/(cliente)/panel/page.tsx en el dashboard) y la sala la nombra NUESTRO
+    # servidor "out_<telefono>_<random>", con el mismo formato a proposito: asi
+    # `load_demo` encuentra su agente igual que en una entrante. El prefijo
+    # distinto hace falta porque una saliente exige esperar el descuelgue (ver
+    # mas abajo, antes del saludo) y una entrante no.
     caller = None
     call_room_name = getattr(ctx.room, "name", None)
+    saliente = bool(call_room_name and call_room_name.startswith("out_"))
     if call_room_name and call_room_name.startswith("call_"):
         caller = call_room_name[len("call_"):].rsplit("_", 1)[0] or None
+    elif saliente:
+        caller = call_room_name[len("out_"):].rsplit("_", 1)[0] or None
     elif call_room_name and "_" in call_room_name:
         caller = call_room_name.rsplit("_", 1)[-1] or None
+
+    # ¿Esta persona se configuró su propio agente en arch-e.world/lander? Si sí,
+    # esta llamada NO la atiende Lander de Joblanders: la atiende su agente.
+    # Un solo número nuestro sirve así para que cualquiera pruebe el producto,
+    # sin comprarle un número a cada uno. Lectura best-effort: si falla, la
+    # llamada sigue normal.
+    demo = await asyncio.to_thread(load_demo, caller)
+    if demo:
+        # Su conocimiento SUSTITUYE al nuestro (mezclarlos daría nuestros
+        # precios a su cliente), su contacto sustituye al directorio, y el CRM
+        # falso se vacía para que no lo saluden como cliente de Joblanders.
+        cfg.knowledge = demo.knowledge
+        cfg.directory = _demo_directory(demo)
+        cfg.clients = []
+        # Un agente de prueba es siempre uno solo: sin triaje ni cambio de modo.
+        cfg.routing_mode = "unified"
 
     # New vs existing: match the caller-ID against the fake client CRM, then tell Lander
     # who is calling and give it the transfer directory so it can route to the right person.
@@ -1570,6 +1647,10 @@ async def entrypoint(ctx: JobContext) -> None:
     # One Lander, three modes: build a shared bundle (base prompt + per-mode role
     # blocks + this call's context) that every mode reuses when we hand off invisibly.
     base_prompt = cfg.prompt or PROMPT_PATH.read_text(encoding="utf-8")
+    # El bloque de la demo va al FINAL del prompt base, así que sus reglas de
+    # conducta se conservan y encima se le dice de quién trabaja.
+    if demo:
+        base_prompt += _demo_block(demo)
     role_prompts = _load_role_prompts(cfg)
     caller_context = _caller_context(client, cfg.directory)
     recall_block = _recall_block(prior_calls)
@@ -1749,10 +1830,13 @@ async def entrypoint(ctx: JobContext) -> None:
         # siptest*, warmup-test-*): no caller, 167 TTS characters of greeting,
         # zero model tokens. They were counted as calls with an empty transcript,
         # which is what made the transcript look broken when it was not.
-        # The test is the SAME "call_" prefix the caller is parsed from above, so
+        # The test is the SAME prefixes the caller is parsed from above, so
         # the two cannot drift; if LiveKit ever renames the room, this line says
         # so out loud in worker.log instead of dropping calls in silence.
-        if not (call_room_name or "").startswith("call_"):
+        # "out_" es una saliente y SI es una llamada: sin esta fila el panel del
+        # cliente no la ensena y, peor, `atarTelefono()` no puede comprobar que el
+        # numero es suyo, que es justo para lo que se marco.
+        if not (call_room_name or "").startswith(("call_", "out_")):
             print(f"[CALLLOG] skip {call_room_name!r}: not a telephony room, no row written")
             return
 
@@ -1845,6 +1929,40 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(_stop_lag_watch)
 
     await session.start(agent=agent, room=ctx.room)
+
+    # SALIENTE: esperar el descuelgue antes de saludar.
+    #
+    # En una llamada ENTRANTE la sala se crea cuando ya han descolgado, asi que
+    # el saludo de abajo siempre tiene a alguien al otro lado. En una SALIENTE la
+    # sala existe desde el primer tono: si saludamos ahi, el saludo se va al vacio
+    # y quien descuelga oye silencio, que es exactamente el fallo que este bloque
+    # evita. LiveKit publica el estado del tramo SIP en el atributo
+    # "sip.callStatus" del participante: dialing -> ringing -> active (o hangup).
+    #
+    # Va DESPUES de session.start a proposito: antes de arrancar la sesion la sala
+    # todavia no esta conectada y `remote_participants` esta vacio siempre. Y va
+    # dentro del `if` a proposito: una entrante no pasa por aqui, asi que su
+    # comportamiento no cambia en nada.
+    if saliente:
+        descolgado = False
+        limite = time.monotonic() + 60.0
+        while time.monotonic() < limite:
+            estados = [
+                (p.attributes or {}).get("sip.callStatus")
+                for p in ctx.room.remote_participants.values()
+            ]
+            # Sin atributo = no es un tramo SIP (navegador), asi que ya escucha.
+            if any(e is None or e == "active" for e in estados):
+                descolgado = True
+                break
+            if estados and all(e == "hangup" for e in estados):
+                break
+            await asyncio.sleep(0.25)
+        if not descolgado:
+            print("[SALIENTE] nadie descolgo; se cierra sin gastar ni un caracter de TTS")
+            ctx.shutdown(reason="outbound_no_answer")
+            return
+        print("[SALIENTE] descolgado; saludamos")
 
     # Mandatory opening turn: STATIC greeting via TTS (no LLM) so the caller ALWAYS
     # hears Lander instantly, even if the first Anthropic completion is slow or times
