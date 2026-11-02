@@ -109,6 +109,7 @@ def save_call_log(
     branch: str | None,
     voice_id: str | None,
     transcript: list[dict],
+    nombre: str | None = None,
     tts_characters: int | None = None,
     tts_audio_seconds: float | None = None,
     stt_audio_seconds: float | None = None,
@@ -132,8 +133,13 @@ def save_call_log(
         "transcript": transcript,
     }
     cost_usd = _estimate_cost_usd(tts_characters, stt_audio_seconds, llm_input_tokens, llm_output_tokens)
+    # `nombre` va en el payload extendido y no en el base a propósito: es una
+    # columna nueva (2026-11-03) y el reintento de abajo tiene que seguir
+    # funcionando contra una base que todavía no la tenga. Perder el nombre es
+    # molesto; perder la llamada entera no es aceptable.
     extended_payload = {
         **base_payload,
+        "nombre": nombre,
         "tts_characters": tts_characters,
         "tts_audio_seconds": tts_audio_seconds,
         "stt_audio_seconds": stt_audio_seconds,

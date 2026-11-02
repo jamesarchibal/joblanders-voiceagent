@@ -685,6 +685,9 @@ class _CallState:
 
     branch: str | None = None
     transferring: bool = False
+    # Cómo dijo llamarse. Vive aquí y no en un modo porque el nombre lo puede
+    # dar en Recepción y la llamada acabar en Soporte. Nulo = no lo dijo.
+    nombre: str | None = None
     # Ficha del cribado de candidato, si la llamada pasó por el modo Cribado.
     cribado: dict | None = None
     # True cuando la llamada arranca directamente en Ventas/Soporte por su propio
@@ -873,6 +876,32 @@ class _BaseLanderAgent(Agent):
                 "insiste en que ya es cliente, ofrécele pasar con una persona."
             ),
         }
+
+    # --- Apuntar cómo se llama ----------------------------------------------
+    @function_tool
+    async def apuntar_nombre(self, context: RunContext, nombre: str) -> dict:
+        """Apunta cómo se llama la persona que llama, para que quede en la ficha.
+
+        Llámala **en cuanto te diga su nombre**, sea en el turno que sea y sea
+        cual sea el motivo de la llamada. Es silenciosa: no digas que lo apuntas
+        ni confirmes el dato en voz alta, sigue la conversación con naturalidad.
+
+        Solo el nombre de QUIEN HABLA contigo. Si te nombra a un tercero ("me
+        atendió Marta"), no la llames. Si no te ha dado el nombre, tampoco: un
+        hueco vacío es correcto y un nombre inventado es un error.
+
+        Args:
+            nombre: Como ha dicho llamarse, tal cual. Solo el nombre de pila si
+                es lo único que ha dado ("Arnau"); nombre y apellido si los dos.
+        """
+        limpio = " ".join((nombre or "").split())
+        # Un tope: por el micrófono entra ruido, y lo que llegue aquí se enseña
+        # tal cual en el panel del cliente. Un nombre no mide 60 caracteres.
+        if not limpio or len(limpio) > 60:
+            return {"apuntado": False}
+        self._state.nombre = limpio
+        print(f"[NOMBRE] {limpio!r}")
+        return {"apuntado": True}
 
     # --- Cierre: despedirse y colgar ----------------------------------------
     @function_tool
@@ -1866,6 +1895,7 @@ async def entrypoint(ctx: JobContext) -> None:
             duration_seconds=int(time.monotonic() - started_mono),
             turns=len(transcript),
             branch=state.branch,
+            nombre=state.nombre,
             voice_id=ELEVEN_VOICE_ID,
             transcript=transcript,
             tts_characters=tts_characters,
