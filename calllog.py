@@ -110,6 +110,7 @@ def save_call_log(
     voice_id: str | None,
     transcript: list[dict],
     nombre: str | None = None,
+    dialed: str | None = None,
     tts_characters: int | None = None,
     tts_audio_seconds: float | None = None,
     stt_audio_seconds: float | None = None,
@@ -133,13 +134,19 @@ def save_call_log(
         "transcript": transcript,
     }
     cost_usd = _estimate_cost_usd(tts_characters, stt_audio_seconds, llm_input_tokens, llm_output_tokens)
-    # `nombre` va en el payload extendido y no en el base a propósito: es una
-    # columna nueva (2026-11-03) y el reintento de abajo tiene que seguir
-    # funcionando contra una base que todavía no la tenga. Perder el nombre es
-    # molesto; perder la llamada entera no es aceptable.
+    # `nombre` y `dialed` van en el payload extendido y no en el base a propósito:
+    # son columnas nuevas (2026-11-03 y 2026-11-10) y el reintento de abajo tiene
+    # que seguir funcionando contra una base que todavía no las tenga. Perder el
+    # nombre es molesto; perder la llamada entera no es aceptable.
+    #
+    # `dialed` es A CUÁL DE NUESTROS NÚMEROS entró la llamada, y es lo que permite
+    # cobrar: la base calcula `dialed9` y el cron de consumo del panel reparte cada
+    # llamada al cliente dueño de ese número. Sin esto, repartir por caller-ID
+    # cobraría a un cliente las llamadas de otro, así que el cron no cobraba nada.
     extended_payload = {
         **base_payload,
         "nombre": nombre,
+        "dialed": dialed,
         "tts_characters": tts_characters,
         "tts_audio_seconds": tts_audio_seconds,
         "stt_audio_seconds": stt_audio_seconds,

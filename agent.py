@@ -1982,6 +1982,11 @@ async def entrypoint(ctx: JobContext) -> None:
             turns=len(transcript),
             branch=state.branch,
             nombre=state.nombre,
+            # A cuál de NUESTROS números entró. Es quien paga la llamada: el cron
+            # de consumo del panel busca al cliente dueño de ese número y le apunta
+            # los 0,20 €. Va vacío en una saliente (ahí el tramo SIP es el destino)
+            # y en una prueba desde el navegador, y vacío significa "no se cobra".
+            dialed=dialed,
             voice_id=ELEVEN_VOICE_ID,
             transcript=transcript,
             tts_characters=tts_characters,
