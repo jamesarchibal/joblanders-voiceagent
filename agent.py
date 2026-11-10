@@ -1547,10 +1547,15 @@ def _demo_directory(demo) -> list[dict]:
 
 
 def _dialed_number(ctx) -> str | None:
-    """The DID (which of OUR numbers) the caller dialled, for separate-mode routing.
+    """A CUÁL DE NUESTROS NÚMEROS ha llamado. Lee los atributos del tramo SIP.
 
-    Read best-effort from the inbound SIP participant attributes; returns None if
-    unavailable (then we fall back to Recepción, i.e. unified behaviour).
+    ⚠️ Solo da algo con la sala YA CONECTADA. Antes de `ctx.connect()`,
+    `remote_participants` está vacío siempre y esto devolvía None en TODAS las
+    llamadas, así que el enrutado por DID nunca llegó a funcionar. Por eso el
+    `entrypoint` conecta temprano; ver el ⚠️ de allí.
+
+    Devuelve None si no hay tramo SIP (una prueba desde el navegador) o si aún no
+    ha llegado. Nunca lanza: un fallo de detección no puede tirar una llamada.
     """
     try:
         room = getattr(ctx, "room", None)
@@ -1564,6 +1569,28 @@ def _dialed_number(ctx) -> str | None:
     except Exception:  # noqa: BLE001 — never let routing detection break the call
         pass
     return None
+
+
+async def _dialed_esperando(ctx, limite: float = 2.0) -> str | None:
+    """Igual que `_dialed_number()`, pero espera a que el tramo SIP esté dentro.
+
+    En una entrante la sala la crea el servicio SIP y el llamante ya está en ella
+    cuando nos despachan, así que esto suele salir en el primer intento. El
+    sondeo es para la carrera: conectar devuelve antes de que haya llegado la
+    lista de participantes.
+
+    El tope existe porque esto corre ANTES del saludo: quien ha llamado está
+    esperando a que descolguemos. Dos segundos es el precio máximo de saber de
+    quién es el agente; agotarlo no rompe nada, solo cae al caller-ID.
+    """
+    fin = time.monotonic() + limite
+    while True:
+        n = _dialed_number(ctx)
+        if n:
+            return n
+        if time.monotonic() >= fin:
+            return None
+        await asyncio.sleep(0.05)
 
 
 def _starting_role(cfg, dialed: str | None) -> str:
@@ -1613,6 +1640,28 @@ async def entrypoint(ctx: JobContext) -> None:
         print(f"[PREWARM] worker warmed via {room_name!r}; returning without a session")
         return
 
+    # ⚠️ CONECTAR AQUÍ, Y NO DEJARLO PARA `session.start`.
+    #
+    # Hasta ahora nadie conectaba la sala a mano: lo hacía `session.start()` al
+    # final del arranque. La consecuencia es que `ctx.room.remote_participants`
+    # estaba VACÍO en todo este bloque, así que `_dialed_number()` devolvía None
+    # en todas las llamadas y no se podía saber a cuál de nuestros números habían
+    # llamado. Y a ese número es a quien pertenece el agente: es lo que hace que
+    # el recepcionista del cliente conteste como él y no como Joblanders. Lo vio
+    # James el 2026-11-10: "he llamado al telefono y almenos responde bien pero
+    # me responde como joblanders".
+    #
+    # `connect()` lleva su propio candado y sale enseguida si ya está conectada
+    # (`if self._connected: return`, livekit-agents 1.6.5), así que el
+    # `session.start()` de abajo sigue igual y no hay doble conexión.
+    #
+    # En try porque un fallo aquí no debe tirar la llamada: `session.start()`
+    # volvería a intentarlo y lo único que se perdería es elegir por DID.
+    try:
+        await ctx.connect()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ROOM] conexión temprana falló ({exc!r}); lo reintenta session.start")
+
     # Read dashboard config (prompt / knowledge / params) once at call start.
     # Blocking stdlib HTTP read, so run it off the event loop. Never raises.
     cfg = await asyncio.to_thread(load_config)
@@ -1641,12 +1690,36 @@ async def entrypoint(ctx: JobContext) -> None:
     elif call_room_name and "_" in call_room_name:
         caller = call_room_name.rsplit("_", 1)[-1] or None
 
-    # ¿Esta persona se configuró su propio agente en arch-e.world/lander? Si sí,
-    # esta llamada NO la atiende Lander de Joblanders: la atiende su agente.
-    # Un solo número nuestro sirve así para que cualquiera pruebe el producto,
-    # sin comprarle un número a cada uno. Lectura best-effort: si falla, la
-    # llamada sigue normal.
-    demo = await asyncio.to_thread(load_demo, caller)
+    # A qué número de los nuestros han llamado. Solo en las ENTRANTES: en una
+    # saliente el tramo SIP es el destino y el DID sería nuestro número de salida,
+    # que no dice de quién es el agente. Las salientes las marca el panel de un
+    # cliente llamándose a sí mismo, así que ahí el caller-ID sigue siendo la
+    # clave buena.
+    dialed = None if saliente else await _dialed_esperando(ctx)
+
+    # ¿De quién es esta llamada? Dos claves, y en este orden:
+    #
+    # 1. EL NÚMERO MARCADO. Si han llamado al teléfono propio de un recepcionista,
+    #    ese teléfono ES su identidad: lo compró para que sus clientes llamen ahí,
+    #    y llame quien llame le tiene que contestar su agente. La fila la deja el
+    #    panel en `landeros_demo_agents` con `phone9` = su número (ver
+    #    `copiarAArche()` en lib/lander/recepcionistas.ts del dashboard).
+    #
+    # 2. EL CALLER-ID, como antes. Es lo que hace funcionar el número COMPARTIDO
+    #    de la demo: quien se configuró un agente en arch-e.world/lander llama a
+    #    nuestro número de siempre y le contesta el suyo, sin comprarle un número
+    #    a cada visitante.
+    #
+    # ⚠️ EL ORDEN ES EL ARREGLO. Al revés, que es como estaba, James llamó a su
+    # recepcionista nuevo (+34 902 808 349) desde su móvil y le contestó el agente
+    # de Joblanders: el caller-ID de su móvil encontró primero la fila de la demo
+    # que él mismo se hizo en la landing. El número marcado manda sobre quién
+    # llama, porque el número es del dueño del agente y el móvil es de cualquiera.
+    #
+    # Lectura best-effort las dos: si fallan, la llamada sigue como Lander.
+    demo = await asyncio.to_thread(load_demo, dialed) if dialed else None
+    if not demo:
+        demo = await asyncio.to_thread(load_demo, caller)
     if demo:
         # Su conocimiento SUSTITUYE al nuestro (mezclarlos daría nuestros
         # precios a su cliente), su contacto sustituye al directorio, y el CRM
@@ -1687,7 +1760,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Enrutado: en "separate", el número marcado (DID) arranca directamente en
     # Ventas/Soporte (independiente, sin triaje). En "unified" siempre Recepción.
-    dialed = _dialed_number(ctx)
+    # `dialed` ya está leído arriba, con la sala conectada; aquí había un segundo
+    # `_dialed_number(ctx)` que, sin conexión, devolvía None siempre.
     start_role = _starting_role(cfg, dialed)
     standalone = cfg.routing_mode == "separate" and start_role != "recepcion"
     agent_name = (cfg.agents.get(start_role) or {}).get("name") or "Lander"
@@ -1708,7 +1782,19 @@ async def entrypoint(ctx: JobContext) -> None:
     # modelo puede hacer el guion sin pasar por `pasar_a_cribado`.
     # Con esto, un branch nulo en la base ya solo puede ser un fallo de escritura.
     branch = "cribado" if cribado_direct else (start_role if standalone else "recepcion")
-    state = _CallState(standalone=standalone, branch=branch)
+    # Si el caller-ID ya lo reconoce, su nombre está en la ficha del CRM y no hay
+    # que preguntarlo: se siembra aquí para que la llamada quede con nombre en el
+    # panel aunque la persona no lo diga nunca en voz alta.
+    #
+    # Medido el 2026-11-03 sobre las 45 llamadas de un cliente conocido: no dijo
+    # su nombre en NINGUNA, y aun así el agente le llamó por su nombre en cinco
+    # turnos, porque lo tenía de la ficha. Sin esto el panel enseñaría 45
+    # llamadas sin nombre de alguien a quien conocemos.
+    #
+    # `apuntar_nombre` lo pisa si la persona dice llamarse de otra manera: manda
+    # lo que diga quien habla, no lo que diga la ficha.
+    nombre_ficha = str((client or {}).get("name") or "").strip() or None
+    state = _CallState(standalone=standalone, branch=branch, nombre=nombre_ficha)
     bundle = _Bundle(
         base_prompt=base_prompt,
         role_prompts=role_prompts,
@@ -1969,10 +2055,14 @@ async def entrypoint(ctx: JobContext) -> None:
     # evita. LiveKit publica el estado del tramo SIP en el atributo
     # "sip.callStatus" del participante: dialing -> ringing -> active (o hangup).
     #
-    # Va DESPUES de session.start a proposito: antes de arrancar la sesion la sala
-    # todavia no esta conectada y `remote_participants` esta vacio siempre. Y va
-    # dentro del `if` a proposito: una entrante no pasa por aqui, asi que su
+    # Va dentro del `if` a proposito: una entrante no pasa por aqui, asi que su
     # comportamiento no cambia en nada.
+    #
+    # Antes decia aqui que tenia que ir DESPUES de session.start porque la sala no
+    # estaba conectada y `remote_participants` salia vacio. Eso ya no es verdad:
+    # el entrypoint conecta al principio (ver su ⚠️). Se queda donde esta porque
+    # lo que espera es el DESCUELGUE, no la conexion, y eso tarda lo que tarde la
+    # persona.
     if saliente:
         descolgado = False
         limite = time.monotonic() + 60.0
