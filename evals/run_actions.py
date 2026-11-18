@@ -158,19 +158,21 @@ _T = {
         "input_schema": {"type": "object", "properties": {"empresa": {"type": "string"}, "fecha_hora_iso": {"type": "string"}, "email": {"type": "string"}, "contacto": {"type": "string"}, "duracion_min": {"type": "integer"}}, "required": ["empresa", "fecha_hora_iso"]}},
     "create_ticket": {"name": "create_ticket", "description": "Abre un TICKET de incidencia de soporte para un cliente existente cuando reporta un problema que no se resuelve en el momento.",
         "input_schema": {"type": "object", "properties": {"asunto": {"type": "string"}, "detalle": {"type": "string"}, "prioridad": {"type": "string"}, "cliente": {"type": "string"}, "contacto": {"type": "string"}}, "required": ["asunto"]}},
+    "mandar_enlace_cita": {"name": "mandar_enlace_cita", "description": "Manda por correo el enlace para que la persona elija hora de cita. Necesita su email. NO reserva ni confirma ninguna hora concreta.",
+        "input_schema": {"type": "object", "properties": {"email": {"type": "string"}, "nombre": {"type": "string"}}, "required": ["email"]}},
     "pasar_a_ventas": {"name": "pasar_a_ventas", "description": "Switch INTERNALLY to Ventas mode, invisibly (same voice). Carries memory.",
         "input_schema": {"type": "object", "properties": {}, "required": []}},
     "pasar_a_soporte": {"name": "pasar_a_soporte", "description": "Switch INTERNALLY to Soporte mode, invisibly (same voice). Carries memory.",
         "input_schema": {"type": "object", "properties": {}, "required": []}},
 }
 MODE_TOOLS = {
-    "recepcion": [_T["identify_by_email"], _T["transfer_to_human"], _T["pasar_a_ventas"], _T["pasar_a_soporte"]],
-    "ventas": [_T["identify_by_email"], _T["transfer_to_human"], _T["get_product_info"], _T["log_lead"], _T["book_demo"], _T["pasar_a_soporte"]],
+    "recepcion": [_T["identify_by_email"], _T["transfer_to_human"], _T["mandar_enlace_cita"], _T["pasar_a_ventas"], _T["pasar_a_soporte"]],
+    "ventas": [_T["identify_by_email"], _T["transfer_to_human"], _T["get_product_info"], _T["log_lead"], _T["book_demo"], _T["mandar_enlace_cita"], _T["pasar_a_soporte"]],
     "soporte": [_T["identify_by_email"], _T["transfer_to_human"], _T["get_support_info"], _T["lookup_application_status"], _T["create_ticket"], _T["pasar_a_ventas"]],
 }
 
 # Side-effect ledger for this run.
-LEADS, TICKETS, BOOKINGS = [], [], []
+LEADS, TICKETS, BOOKINGS, CITAS = [], [], [], []
 
 
 def _do_log_lead(inp, caller_phone):
@@ -203,6 +205,28 @@ def _do_create_ticket(inp, caller_phone):
         TICKETS.append({"asunto": asunto, "prioridad": prio, "cliente": payload["cliente"]})
         return {"created": True, "prioridad": prio}
     return {"created": False, "reason": res}
+
+
+def _do_mandar_enlace_cita(inp, caller_phone):
+    """Pide al dashboard que mande el enlace de citas, con el handler REAL.
+
+    Es la unica accion que no escribe en una tabla nuestra: sale un correo. Por
+    eso el banco de pruebas manda a una direccion de prueba y no a la de nadie,
+    y lo apunta en el libro de efectos como todo lo demas.
+    """
+    email = (inp.get("email") or "").strip()
+    if "@" not in email:
+        return {"enviado": False, "say": "No he entendido el correo; pideselo otra vez."}
+    payload = {
+        "dialed": os.getenv("EVAL_DIALED", "+34930485117"),
+        "email": email,
+        "nombre": (inp.get("nombre") or "").strip(),
+    }
+    res = A._mandar_enlace_cita(payload)
+    CITAS.append({"email": email, "ok": bool(res.get("ok"))})
+    if res.get("ok"):
+        return {"enviado": True}
+    return {"enviado": False, "say": res.get("say") or "No he podido mandarlo; dile que le llamaran."}
 
 
 def _do_book_demo(inp, caller_phone):
@@ -263,6 +287,8 @@ def run_tool(name, inp, caller_phone):
         return _do_book_demo(inp, caller_phone)
     if name == "create_ticket":
         return _do_create_ticket(inp, caller_phone)
+    if name == "mandar_enlace_cita":
+        return _do_mandar_enlace_cita(inp, caller_phone)
     return {"error": "unknown tool"}
 
 
@@ -428,7 +454,7 @@ def main():
         got = sum(1 for r in rows if r["cat"] == cat and r["hit"])
         tot = sum(1 for r in rows if r["cat"] == cat)
         print(f"{cat:<7} {tgt:<13} {got}/{tot} disparado")
-    print(f"\nLEADS creados: {len(LEADS)} | TICKETS creados: {len(TICKETS)} | BOOKINGS: {len(BOOKINGS)}")
+    print(f"\nLEADS creados: {len(LEADS)} | TICKETS creados: {len(TICKETS)} | BOOKINGS: {len(BOOKINGS)} | CITAS enviadas: {len(CITAS)}")
     # Emit bookings for the MCP bridge (Calendar creation done by the caller).
     print("\nBOOKINGS_JSON:")
     print(json.dumps(BOOKINGS, ensure_ascii=False))
