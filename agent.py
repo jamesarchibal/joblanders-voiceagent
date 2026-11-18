@@ -102,6 +102,22 @@ GREETING_TEXT = os.getenv("GREETING_TEXT") or (
     "Hola, soy {name}, el asistente virtual con inteligencia artificial de "
     "Joblanders. ¿En qué puedo ayudarte?"
 )
+# Saludo cuando la llamada entra por el numero de un CLIENTE.
+#
+# El fijo de arriba dice "de Joblanders", y durante meses eso fue verdad porque
+# todas las llamadas eran nuestras. Desde que un cliente tiene su propio numero
+# es mentira: su recepcionista se presentaba como de otra empresa. Lo vio James
+# el 18-11-2026 llamando a su propio numero de prueba.
+#
+# Tres cosas copiadas del saludo de Cribado, que ya las aprendio a base de
+# llamadas reales: "Sóc una IA" equivalente en frase APARTE (el aviso del
+# art. 50 del reglamento europeo se cumple igual y el TTS no lo destroza
+# pegado), "Joblanders" nunca aparece, y se nombra el negocio para que quien
+# llama sepa en el primer segundo que ha acertado de numero.
+GREETING_TEXT_CLIENTE = os.getenv("GREETING_TEXT_CLIENTE") or (
+    "Hola, soy {name}, el asistente de {empresa}. Soy una inteligencia "
+    "artificial. ¿En qué puedo ayudarte?"
+)
 # Saludo propio de Cribado: quien llama es un candidato, no un cliente. Va en código y no
 # en un secreto a propósito, porque `lk agent update-secrets` REEMPLAZA en bloque.
 # Tres decisiones medidas el 29-sep, no estéticas:
@@ -2206,16 +2222,20 @@ async def entrypoint(ctx: JobContext) -> None:
     # OJO: en la demo `start_role` SIGUE siendo "recepcion" (ver `cribado_direct` arriba);
     # a Cribado se entra por `RecepcionistaCribadoAgent`, no cambiando el rol. Mirar solo
     # `start_role == "cribado"` dejaba la demo con el saludo genérico.
-    greeting = (
-        GREETING_TEXT_CRIBADO
-        if (cribado_direct or start_role == "cribado")
-        else GREETING_TEXT
-    )
+    # El de cliente solo si HAY nombre de empresa. Sin el, el saludo saldria
+    # "el asistente de ." y es peor que decir Joblanders.
+    empresa_cliente = (getattr(demo, "empresa", None) or "").strip() if demo else ""
+    if cribado_direct or start_role == "cribado":
+        greeting = GREETING_TEXT_CRIBADO
+    elif empresa_cliente:
+        greeting = GREETING_TEXT_CLIENTE
+    else:
+        greeting = GREETING_TEXT
     print(f"[GREETING] cribado={cribado_direct or start_role == 'cribado'} "
-          f"start_role={start_role}")
+          f"start_role={start_role} empresa={empresa_cliente!r}")
     try:
         await session.say(
-            greeting.format(name=agent_name),
+            greeting.format(name=agent_name, empresa=empresa_cliente or "Joblanders"),
             allow_interruptions=True,
         )
     except Exception as exc:  # noqa: BLE001 — never let the greeting break the call
