@@ -62,21 +62,35 @@ def _last9(phone: str | None) -> str:
     return digits[-9:] if len(digits) >= 9 else digits
 
 
-def fetch_prior_calls(caller: str | None, *, limit: int = 3) -> list[dict]:
+def fetch_prior_calls(
+    caller: str | None, dialed: str | None = None, *, limit: int = 3
+) -> list[dict]:
     """Best-effort read of this caller's most recent past calls. Never raises.
 
     Matches by the last 9 digits of the phone (same rule as client matching in
     agent.py), so formatting differences (+34 / 0034 / spaces) still line up.
     Returns the newest `limit` rows (started_at/branch/duration_seconds/transcript)
     so the agent can greet a returning caller with continuity.
+
+    ⚠️ SE FILTRA TAMBIEN POR EL NUMERO AL QUE LLAMARON (`dialed`), y eso no es un
+    detalle: sin ese filtro, alguien que llamo a nuestro numero y luego llama al
+    recepcionista de un cliente le llega a ESE cliente con lo que nos dijo a
+    NOSOTROS, y al reves. Es el mismo fallo que el cobro por caller-ID, pero lo
+    que se escapa no es dinero, son conversaciones.
+
+    Sin `dialed` no se recuerda nada. Es a proposito: antes del 12-11-2026 las
+    filas no guardaban a quien llamaron, asi que no se pueden atribuir, y
+    recordar de mas es peor que no recordar.
     """
     key = _last9(caller)
-    if not (SUPABASE_URL and SUPABASE_KEY and key):
+    did = _last9(dialed)
+    if not (SUPABASE_URL and SUPABASE_KEY and key and did):
         return []
     query = (
         f"{SUPABASE_URL}/rest/v1/landeros_calls"
         f"?select=started_at,branch,duration_seconds,transcript"
         f"&caller=like.*{key}"
+        f"&dialed9=eq.{did}"
         f"&order=started_at.desc"
         f"&limit={int(limit)}"
     )

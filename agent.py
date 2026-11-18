@@ -1851,7 +1851,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Recall: past calls from this same caller become context for continuity.
     # Best-effort read (never raises); matched by last-9-digits like the CRM.
-    prior_calls = await asyncio.to_thread(fetch_prior_calls, caller)
+    prior_calls = await asyncio.to_thread(fetch_prior_calls, caller, dialed)
     print(f"[RECALL] caller={caller!r} -> {len(prior_calls)} prior call(s)")
 
     # One Lander, three modes: build a shared bundle (base prompt + per-mode role
