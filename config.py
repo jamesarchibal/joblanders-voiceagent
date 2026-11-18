@@ -66,6 +66,10 @@ class DemoAgent:
     knowledge: list[dict] = field(default_factory=list)  # [{topic, answer}, ...]
     transfer_name: str | None = None
     transfer_phone: str | None = None
+    # Pagina publica donde quien llama elige hueco (Google Appointments,
+    # Cal.com, Calendly). El agente la MANDA por correo; no reserva el. La pone
+    # el cliente en su panel y la copia `copiarAArche()` en el dashboard.
+    citas_url: str | None = None
     calls: int = 0
 
 
@@ -109,7 +113,7 @@ def load_demo(caller: str | None) -> DemoAgent | None:
         raw = _request(
             f"{SUPABASE_URL}/rest/v1/landeros_demo_agents"
             f"?phone9=eq.{key}&select=phone,empresa,persona,knowledge,"
-            "transfer_name,transfer_phone,calls&limit=1"
+            "transfer_name,transfer_phone,citas_url,calls&limit=1"
         )
         rows = json.loads(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 (degrade gracefully on any failure)
@@ -127,6 +131,7 @@ def load_demo(caller: str | None) -> DemoAgent | None:
         knowledge=[f for f in (kb if isinstance(kb, list) else []) if isinstance(f, dict)],
         transfer_name=row.get("transfer_name"),
         transfer_phone=row.get("transfer_phone"),
+        citas_url=row.get("citas_url"),
         calls=int(row.get("calls") or 0),
     )
 

@@ -344,6 +344,50 @@ def _match_knowledge(topic: str, knowledge: list[dict], category: str) -> dict |
     return {"found": True, "topic": best.get("topic"), "answer": answer}
 
 
+def _mandar_enlace_cita(payload: dict) -> dict:
+    """Pide al dashboard que mande a quien llama el enlace de citas del cliente.
+
+    El agente NO manda correo: pide que se mande. Las credenciales de correo
+    viven en un solo proceso, el dashboard, y asi este agente no puede
+    escribirle a nadie que no sea por esa puerta.
+
+    Por que un enlace y no reservar aqui: una pagina de citas de Google ya
+    enseña los huecos LIBRES de verdad, calculados por Google en vivo y sin
+    pedirle sesion a nadie. Reservar por nuestra cuenta pediria OAuth con el
+    Google del cliente, con verificacion y tope de 100 usuarios, para acabar
+    ofreciendo la misma lista. Y mandar el enlace es lo que hace una persona por
+    telefono: "ahora te lo mando y eliges".
+
+    Blocking urllib POST: llamar con asyncio.to_thread. Nunca lanza.
+    """
+    import urllib.request
+
+    base = (os.getenv("LANDER_API_URL") or "https://joblanders-dashboard.vercel.app").rstrip("/")
+    token = os.getenv("LANDER_AGENT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "reason": "no_token"}
+    req = urllib.request.Request(
+        f"{base}/api/lander/cita",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        # Incluido el 400 de un correo mal entendido: el cuerpo trae `say`, y
+        # leerlo es mejor que inventarse una excusa en voz.
+        body = ""
+        with contextlib.suppress(Exception):
+            body = exc.read().decode("utf-8")  # type: ignore[attr-defined]
+        if body:
+            with contextlib.suppress(Exception):
+                return json.loads(body)
+        print(f"[CITA] fallo al pedir el envio ({exc!r})")
+        return {"ok": False, "reason": "error"}
+
+
 def _crm_log_lead(payload: dict) -> dict:
     """Insert one qualified inbound lead into the dashboard lab CRM (crm_companies,
     business='lab'). Blocking urllib POST — call via asyncio.to_thread. Best-effort:
@@ -722,6 +766,12 @@ class _Bundle:
     agent_name: str = "Lander"
     # Caller-ID entrante (para registrar el teléfono al loguear un lead en el CRM).
     caller: str | None = None
+    # Número al que HAN LLAMADO. Identifica al cliente, no a quien llama, así
+    # que es la clave con la que el dashboard sabe de quién es la agenda.
+    dialed: str | None = None
+    # Página de citas del cliente, si la puso en su panel. Con ella el agente
+    # puede mandar el enlace; sin ella, no promete ninguna cita.
+    citas_url: str | None = None
     # True solo para los números de CRIBADO_DEMO_NUMBERS: habilita el modo Cribado.
     cribado_demo: bool = False
 
@@ -902,6 +952,53 @@ class _BaseLanderAgent(Agent):
         self._state.nombre = limpio
         print(f"[NOMBRE] {limpio!r}")
         return {"apuntado": True}
+
+    # --- Cita: mandarle el enlace para que elija hueco ----------------------
+    @function_tool
+    async def mandar_enlace_cita(
+        self, context: RunContext, email: str, nombre: str = "",
+    ) -> dict:
+        """Manda por correo el enlace para que la persona elija hora de cita.
+
+        Llamala cuando quiera una cita, una visita o una reunion y te haya dado
+        su CORREO. Pideselo en una frase corta ("¿me dices tu correo y te mando
+        el enlace para elegir hora?") y repitelo en voz para confirmarlo antes
+        de llamar, porque un correo deletreado por telefono se entiende mal.
+
+        NO digas ninguna hora concreta ni confirmes ningun hueco: tu no reservas,
+        mandas el enlace y la persona elige. Si la herramienta devuelve ok=false,
+        lee su campo `say` y haz eso.
+
+        Args:
+            email: El correo que te ha dado, p.ej. "laura@empresa.com".
+            nombre: Su nombre, si lo ha dicho.
+        """
+        correo = (email or "").strip()
+        if "@" not in correo:
+            return {"enviado": False, "say": "No he entendido el correo; pideselo otra vez."}
+        if not getattr(self._bundle, "citas_url", None):
+            # El cliente no ha puesto enlace en su panel. Decirlo evita prometer
+            # un correo que no va a salir.
+            return {
+                "enviado": False,
+                "say": "No tengo agenda para esta cuenta; dile que le llamaran para cerrar la cita.",
+            }
+        res = await asyncio.to_thread(
+            _mandar_enlace_cita,
+            {
+                "dialed": getattr(self._bundle, "dialed", None) or "",
+                "email": correo,
+                "nombre": (nombre or "").strip(),
+            },
+        )
+        if res.get("ok"):
+            print(f"[CITA] enlace enviado a {correo!r}")
+            return {"enviado": True}
+        print(f"[CITA] no enviado a {correo!r} -> {res}")
+        return {
+            "enviado": False,
+            "say": res.get("say") or "No he podido mandarlo; dile que le llamaran.",
+        }
 
     # --- Cierre: despedirse y colgar ----------------------------------------
     @function_tool
@@ -1520,6 +1617,17 @@ def _demo_block(demo) -> str:
         lines += ["QUIÉN ERES Y QUÉ NEGOCIO ATIENDES:", demo.persona.strip(), ""]
     if (demo.transfer_name or "").strip():
         lines += [f"PERSONA DE CONTACTO PARA PASAR LA LLAMADA: {demo.transfer_name.strip()}", ""]
+    # Solo se nombra la cita si hay enlace. Sin el, la herramienta existe pero
+    # contesta que no hay agenda, y el agente no tiene por que haberla ofrecido.
+    if (getattr(demo, "citas_url", None) or "").strip():
+        lines += [
+            "CITAS:",
+            "  - Si quieren cita, visita o reunion, NO digas ninguna hora ni la",
+            "    apuntes tu. Pideles el correo en una frase corta, repitelo en voz",
+            "    para confirmarlo, y usa `mandar_enlace_cita`. Ellos eligen el",
+            "    hueco en el enlace que les llega.",
+            "",
+        ]
     lines += ["=" * 70, ""]
     return "\n".join(lines)
 
@@ -1809,6 +1917,8 @@ async def entrypoint(ctx: JobContext) -> None:
         routing_mode=cfg.routing_mode,
         agent_name=agent_name,
         caller=caller,
+        dialed=dialed,
+        citas_url=(getattr(demo, "citas_url", None) if demo else None),
         cribado_demo=cribado_demo,
     )
     voice_settings = elevenlabs.VoiceSettings(
