@@ -30,7 +30,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+import wave
+
 from livekit import api
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentSession,
@@ -401,6 +404,65 @@ def _mandar_enlace_cita(payload: dict) -> dict:
             with contextlib.suppress(Exception):
                 return json.loads(body)
         print(f"[CITA] fallo al pedir el envio ({exc!r})")
+        return {"ok": False, "reason": "error"}
+
+
+def _ui_crear(payload: dict) -> dict:
+    """Pide al dashboard un codigo para la UI dinamica que Lander dicta en voz.
+
+    El llamante abre `joblanders.ai/u/<codigo>` y rellena sus datos en pantalla,
+    en vez de deletrearlos por telefono. Devuelve {"ok": bool, "codigo": ...}.
+
+    Blocking urllib POST: llamar con asyncio.to_thread. Nunca lanza.
+    """
+    import urllib.request
+
+    base = (os.getenv("LANDER_API_URL") or "https://joblanders-dashboard.vercel.app").rstrip("/")
+    token = os.getenv("LANDER_AGENT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "reason": "no_token"}
+    req = urllib.request.Request(
+        f"{base}/api/lander/ui",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        body = ""
+        with contextlib.suppress(Exception):
+            body = exc.read().decode("utf-8")  # type: ignore[attr-defined]
+        if body:
+            with contextlib.suppress(Exception):
+                return json.loads(body)
+        print(f"[UI] fallo al crear el codigo ({exc!r})")
+        return {"ok": False, "reason": "error"}
+
+
+def _ui_estado(codigo: str) -> dict:
+    """Lee el estado de un codigo de la UI dinamica desde el dashboard.
+
+    Devuelve {"ok": bool, "estado": "abierto"|"hecho"|"caducado"|"inexistente",
+    "datos": {...}}. Blocking urllib GET: llamar con asyncio.to_thread. Nunca lanza.
+    """
+    import urllib.request
+
+    base = (os.getenv("LANDER_API_URL") or "https://joblanders-dashboard.vercel.app").rstrip("/")
+    token = os.getenv("LANDER_AGENT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "reason": "no_token"}
+    req = urllib.request.Request(
+        f"{base}/api/lander/ui?codigo={codigo}",
+        method="GET",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[UI] fallo al leer el codigo ({exc!r})")
         return {"ok": False, "reason": "error"}
 
 
@@ -1015,6 +1077,59 @@ class _BaseLanderAgent(Agent):
             "enviado": False,
             "say": res.get("say") or "No he podido mandarlo; dile que le llamaran.",
         }
+
+    # --- UI dinamica: dictar un codigo para que rellene datos en pantalla ---
+    @function_tool
+    async def abrir_ui(self, context: RunContext) -> dict:
+        """Abre una pagina donde la persona escribe su NOMBRE, APELLIDO y EMAIL,
+        y te devuelve un codigo de 6 digitos para dictarselo en voz.
+
+        Usala en vez de pedir el correo deletreado cuando necesites sus datos de
+        contacto (por ejemplo antes de mandar el enlace de cita): un correo dicho
+        por telefono se entiende mal, y en la pagina lo escribe la persona.
+
+        Cuando te devuelva el codigo, di algo como "te paso una pagina: entra en
+        joblanders punto a i, y pon el codigo", y DICTA los seis digitos de dos en
+        dos. Luego espera a que diga que lo ha enviado y llama a `comprobar_ui`
+        con ese mismo codigo. Si devuelve abierto=false, lee su campo `say` y
+        sigue por voz.
+        """
+        res = await asyncio.to_thread(
+            _ui_crear,
+            {"dialed": getattr(self._bundle, "dialed", None) or "", "paso": "contacto"},
+        )
+        codigo = str(res.get("codigo") or "")
+        if res.get("ok") and len(codigo) == 6:
+            print(f"[UI] codigo {codigo} creado")
+            return {"abierto": True, "codigo": codigo}
+        print(f"[UI] no creado -> {res}")
+        return {
+            "abierto": False,
+            "say": res.get("say") or "No he podido abrir la pagina; sigue por voz.",
+        }
+
+    @function_tool
+    async def comprobar_ui(self, context: RunContext, codigo: str) -> dict:
+        """Mira si la persona ya ha enviado sus datos en la pagina.
+
+        Llamala con el codigo que dictaste, cuando la persona diga que ya lo ha
+        enviado. Si devuelve hecho=true, tienes sus datos en `datos` (nombre,
+        apellido, email): confirmalos en voz. Si hecho=false, lee su `say`.
+
+        Args:
+            codigo: Los seis digitos que dictaste, p.ej. "482105".
+        """
+        limpio = "".join(ch for ch in (codigo or "") if ch.isdigit())
+        if len(limpio) != 6:
+            return {"hecho": False, "say": "No tengo bien el codigo; dime los seis digitos."}
+        res = await asyncio.to_thread(_ui_estado, limpio)
+        if res.get("ok") and res.get("estado") == "hecho":
+            datos = res.get("datos") or {}
+            print(f"[UI] codigo {limpio} hecho -> {datos}")
+            return {"hecho": True, "datos": datos}
+        if res.get("estado") == "caducado":
+            return {"hecho": False, "say": "El codigo ha caducado; te paso uno nuevo."}
+        return {"hecho": False, "say": "Aun no me llega; dale a Enviar en la pagina."}
 
     # --- Cierre: despedirse y colgar ----------------------------------------
     @function_tool
@@ -1670,6 +1785,39 @@ def _demo_directory(demo) -> list[dict]:
     ]
 
 
+SALUDO_WAV = Path(__file__).resolve().parent / "audio" / "saludo-generico-es.wav"
+SALUDO_TXT = SALUDO_WAV.with_suffix(".txt")
+
+
+async def _frames_wav(ruta: Path, trozo_ms: int = 10):
+    """Lee un WAV PCM del disco y lo va soltando como AudioFrame."""
+    with wave.open(str(ruta), "rb") as w:
+        sr, ch = w.getframerate(), w.getnchannels()
+        por_trozo = int(sr * trozo_ms / 1000)
+        while True:
+            crudo = w.readframes(por_trozo)
+            if not crudo:
+                return
+            yield rtc.AudioFrame(
+                data=crudo, sample_rate=sr, num_channels=ch,
+                samples_per_channel=len(crudo) // (2 * ch),
+            )
+
+
+def _saludo_grabado(texto: str):
+    """El audio pregrabado SOLO si dice exactamente este texto. Si no, None."""
+    try:
+        if not (SALUDO_WAV.exists() and SALUDO_TXT.exists()):
+            return None
+        if SALUDO_TXT.read_text(encoding="utf-8").strip() != texto.strip():
+            print("[GREETING] el texto no coincide con el grabado; uso el TTS")
+            return None
+        return _frames_wav(SALUDO_WAV)
+    except Exception as exc:  # noqa: BLE001 — nunca romper el saludo por esto
+        print(f"[GREETING] no pude usar el audio pregrabado ({exc!r}); uso el TTS")
+        return None
+
+
 def _dialed_number(ctx) -> str | None:
     """A CUÁL DE NUESTROS NÚMEROS ha llamado. Lee los atributos del tramo SIP.
 
@@ -2215,6 +2363,16 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         print("[SALIENTE] descolgado; saludamos")
 
+    # Saludo PREGRABADO. Medido el 2026-12-17 en una llamada real: el primer
+    # `ttfb` de ElevenLabs es 2,75 s y el resto de la llamada baja a 0,13 s. Ese
+    # coste es abrir el websocket, se paga una vez y cae justo en el peor momento,
+    # el silencio inicial que hace colgar a la gente. El saludo generico es
+    # siempre el mismo texto, asi que no hay razon para sintetizarlo cada vez.
+    #
+    # Solo se usa el fichero si el texto que tocaria decir coincide EXACTO con el
+    # que se grabo (audio/saludo-generico-es.txt). Asi, si alguien cambia el
+    # nombre del agente o el saludo, vuelve solo al TTS en vez de decir una cosa
+    # distinta de la que suena. Cualquier fallo cae al camino de siempre.
     # Mandatory opening turn: STATIC greeting via TTS (no LLM) so the caller ALWAYS
     # hears Lander instantly, even if the first Anthropic completion is slow or times
     # out on a cold start. Covers name + AI disclosure + offer to help. The LLM only
@@ -2233,11 +2391,14 @@ async def entrypoint(ctx: JobContext) -> None:
         greeting = GREETING_TEXT
     print(f"[GREETING] cribado={cribado_direct or start_role == 'cribado'} "
           f"start_role={start_role} empresa={empresa_cliente!r}")
+    texto_saludo = greeting.format(name=agent_name, empresa=empresa_cliente or "Joblanders")
+    audio_saludo = _saludo_grabado(texto_saludo)
     try:
-        await session.say(
-            greeting.format(name=agent_name, empresa=empresa_cliente or "Joblanders"),
-            allow_interruptions=True,
-        )
+        if audio_saludo is not None:
+            print("[GREETING] usando el audio pregrabado")
+            await session.say(texto_saludo, audio=audio_saludo, allow_interruptions=True)
+        else:
+            await session.say(texto_saludo, allow_interruptions=True)
     except Exception as exc:  # noqa: BLE001 — never let the greeting break the call
         print(f"[GREETING] static say failed ({exc!r}); falling back to LLM reply")
         await session.generate_reply(
