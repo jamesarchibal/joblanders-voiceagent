@@ -1089,8 +1089,9 @@ class _BaseLanderAgent(Agent):
         por telefono se entiende mal, y en la pagina lo escribe la persona.
 
         Cuando te devuelva el codigo, di algo como "te paso una pagina: entra en
-        joblanders punto a i, y pon el codigo", y DICTA los seis digitos de dos en
-        dos. Luego espera a que diga que lo ha enviado y llama a `comprobar_ui`
+        joblanders punto a i, barra, y marca estos seis numeros", y DICTA los seis
+        digitos de dos en dos (la pagina queda en joblanders.ai/<codigo>). Luego
+        espera a que diga que lo ha enviado y llama a `comprobar_ui`
         con ese mismo codigo. Si devuelve abierto=false, lee su campo `say` y
         sigue por voz.
         """
