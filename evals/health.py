@@ -160,6 +160,10 @@ def _pct(n: int, d: int) -> float:
     return (n / d) if d else 0.0
 
 
+# Minimum calls in the window before zero human turns counts as a failure.
+MIN_CALLS_TO_JUDGE = 3
+
+
 def report(g: dict) -> int:
     n, s = len(g["calls"]), len(g["spoke"])
     print(f"telephone calls:            {n}")
@@ -167,8 +171,33 @@ def report(g: dict) -> int:
     print(f"  hung up on the greeting:  {len(g['hung_on_greeting'])}")
     print(f"  dead air (>=180s, greeting only): {len(g['dead_air'])}")
     if not s:
-        print("\nno call with a human turn in this window, nothing to grade")
-        return 0
+        # A window with traffic and NOT ONE human turn is the worst result this
+        # file can measure, not an absence of data. It used to print "nothing to
+        # grade" and exit 0, so the deploy gate waved through a dead system: on
+        # 2026-12-17 the window since 9 Nov held 7 calls, 0 human turns, and
+        # `desplegar.sh` would still have deployed. Three failures that month
+        # (a sleeping worker, a lost SIP route, a demo row on the public number)
+        # all showed up here as silence and none of them stopped anything.
+        #
+        # Three calls is the floor for calling it: one or two callers can hang
+        # up for their own reasons, and a false alarm that blocks a fix is worse
+        # than no alarm at all.
+        if not n:
+            print("\nNO DATA: not a single call in this window.")
+            print("Nothing was measured, so this is not a pass. If the number is "
+                  "published and advertised, zero calls is itself worth a look.")
+            return 0
+        if n < MIN_CALLS_TO_JUDGE:
+            print(f"\nTOO FEW: {n} call(s), none with a human turn. Below the "
+                  f"{MIN_CALLS_TO_JUDGE}-call floor, so not graded.")
+            return 0
+        print(f"\nGATE FAILED: {n} calls and NOT ONE where a person got to "
+              "speak with the agent.")
+        print("  hung up on the greeting: %d   dead air: %d"
+              % (len(g["hung_on_greeting"]), len(g["dead_air"])))
+        print("  Callers are reaching the line and leaving with nothing. Check "
+              "the worker is awake and the SIP route before deploying.")
+        return 1
 
     nr, tr = _pct(len(g["no_reply"]), s), _pct(len(g["truncated"]), s)
     rows = [
