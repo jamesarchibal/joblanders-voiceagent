@@ -404,6 +404,65 @@ def _mandar_enlace_cita(payload: dict) -> dict:
         return {"ok": False, "reason": "error"}
 
 
+def _ui_crear(payload: dict) -> dict:
+    """Pide al dashboard un codigo para la UI dinamica que Lander dicta en voz.
+
+    El llamante abre `joblanders.ai/u/<codigo>` y rellena sus datos en pantalla,
+    en vez de deletrearlos por telefono. Devuelve {"ok": bool, "codigo": ...}.
+
+    Blocking urllib POST: llamar con asyncio.to_thread. Nunca lanza.
+    """
+    import urllib.request
+
+    base = (os.getenv("LANDER_API_URL") or "https://joblanders-dashboard.vercel.app").rstrip("/")
+    token = os.getenv("LANDER_AGENT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "reason": "no_token"}
+    req = urllib.request.Request(
+        f"{base}/api/lander/ui",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        body = ""
+        with contextlib.suppress(Exception):
+            body = exc.read().decode("utf-8")  # type: ignore[attr-defined]
+        if body:
+            with contextlib.suppress(Exception):
+                return json.loads(body)
+        print(f"[UI] fallo al crear el codigo ({exc!r})")
+        return {"ok": False, "reason": "error"}
+
+
+def _ui_estado(codigo: str) -> dict:
+    """Lee el estado de un codigo de la UI dinamica desde el dashboard.
+
+    Devuelve {"ok": bool, "estado": "abierto"|"hecho"|"caducado"|"inexistente",
+    "datos": {...}}. Blocking urllib GET: llamar con asyncio.to_thread. Nunca lanza.
+    """
+    import urllib.request
+
+    base = (os.getenv("LANDER_API_URL") or "https://joblanders-dashboard.vercel.app").rstrip("/")
+    token = os.getenv("LANDER_AGENT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "reason": "no_token"}
+    req = urllib.request.Request(
+        f"{base}/api/lander/ui?codigo={codigo}",
+        method="GET",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[UI] fallo al leer el codigo ({exc!r})")
+        return {"ok": False, "reason": "error"}
+
+
 def _crm_log_lead(payload: dict) -> dict:
     """Insert one qualified inbound lead into the dashboard lab CRM (crm_companies,
     business='lab'). Blocking urllib POST — call via asyncio.to_thread. Best-effort:
@@ -1015,6 +1074,59 @@ class _BaseLanderAgent(Agent):
             "enviado": False,
             "say": res.get("say") or "No he podido mandarlo; dile que le llamaran.",
         }
+
+    # --- UI dinamica: dictar un codigo para que rellene datos en pantalla ---
+    @function_tool
+    async def abrir_ui(self, context: RunContext) -> dict:
+        """Abre una pagina donde la persona escribe su NOMBRE, APELLIDO y EMAIL,
+        y te devuelve un codigo de 6 digitos para dictarselo en voz.
+
+        Usala en vez de pedir el correo deletreado cuando necesites sus datos de
+        contacto (por ejemplo antes de mandar el enlace de cita): un correo dicho
+        por telefono se entiende mal, y en la pagina lo escribe la persona.
+
+        Cuando te devuelva el codigo, di algo como "te paso una pagina: entra en
+        joblanders punto a i, y pon el codigo", y DICTA los seis digitos de dos en
+        dos. Luego espera a que diga que lo ha enviado y llama a `comprobar_ui`
+        con ese mismo codigo. Si devuelve abierto=false, lee su campo `say` y
+        sigue por voz.
+        """
+        res = await asyncio.to_thread(
+            _ui_crear,
+            {"dialed": getattr(self._bundle, "dialed", None) or "", "paso": "contacto"},
+        )
+        codigo = str(res.get("codigo") or "")
+        if res.get("ok") and len(codigo) == 6:
+            print(f"[UI] codigo {codigo} creado")
+            return {"abierto": True, "codigo": codigo}
+        print(f"[UI] no creado -> {res}")
+        return {
+            "abierto": False,
+            "say": res.get("say") or "No he podido abrir la pagina; sigue por voz.",
+        }
+
+    @function_tool
+    async def comprobar_ui(self, context: RunContext, codigo: str) -> dict:
+        """Mira si la persona ya ha enviado sus datos en la pagina.
+
+        Llamala con el codigo que dictaste, cuando la persona diga que ya lo ha
+        enviado. Si devuelve hecho=true, tienes sus datos en `datos` (nombre,
+        apellido, email): confirmalos en voz. Si hecho=false, lee su `say`.
+
+        Args:
+            codigo: Los seis digitos que dictaste, p.ej. "482105".
+        """
+        limpio = "".join(ch for ch in (codigo or "") if ch.isdigit())
+        if len(limpio) != 6:
+            return {"hecho": False, "say": "No tengo bien el codigo; dime los seis digitos."}
+        res = await asyncio.to_thread(_ui_estado, limpio)
+        if res.get("ok") and res.get("estado") == "hecho":
+            datos = res.get("datos") or {}
+            print(f"[UI] codigo {limpio} hecho -> {datos}")
+            return {"hecho": True, "datos": datos}
+        if res.get("estado") == "caducado":
+            return {"hecho": False, "say": "El codigo ha caducado; te paso uno nuevo."}
+        return {"hecho": False, "say": "Aun no me llega; dale a Enviar en la pagina."}
 
     # --- Cierre: despedirse y colgar ----------------------------------------
     @function_tool
